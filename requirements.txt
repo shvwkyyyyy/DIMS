@@ -1,0 +1,11 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+sqlalchemy>=2.0.30
+sqlalchemy-cockroachdb>=2.0.2
+psycopg[binary]>=3.2.0
+pydantic>=2.8.0
+pydantic-settings>=2.4.0
+typer>=0.12.0
+bcrypt>=4.1.0,<5.0.0
+PyJWT>=2.9.0
+python-dotenv>=1.0.1

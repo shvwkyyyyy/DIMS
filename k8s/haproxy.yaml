@@ -1,0 +1,98 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: haproxy-config
+data:
+  haproxy.cfg: |
+    global
+        maxconn 4096
+
+    defaults
+        mode tcp
+        timeout connect 10s
+        timeout client 10m
+        timeout server 10m
+        option clitcpka
+
+    resolvers k8s
+        parse-resolv-conf
+        hold valid 10s
+
+    listen cockroach
+        bind :26257
+        mode tcp
+        balance roundrobin
+        option httpchk GET /health?ready=1
+        server crdb0 cockroachdb-0.cockroachdb.default.svc.cluster.local:26257 check port 8080 inter 2s fall 2 rise 2 resolvers k8s init-addr libc,none
+        server crdb1 cockroachdb-1.cockroachdb.default.svc.cluster.local:26257 check port 8080 inter 2s fall 2 rise 2 resolvers k8s init-addr libc,none
+        server crdb2 cockroachdb-2.cockroachdb.default.svc.cluster.local:26257 check port 8080 inter 2s fall 2 rise 2 resolvers k8s init-addr libc,none
+
+    listen stats
+        bind :8404
+        mode http
+        stats enable
+        stats uri /
+        stats refresh 2s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: haproxy
+  labels:
+    app: haproxy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: haproxy
+  template:
+    metadata:
+      labels:
+        app: haproxy
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: haproxy
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: haproxy
+          image: haproxy:2.9-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 26257
+              name: sql
+            - containerPort: 8404
+              name: stats
+          volumeMounts:
+            - name: config
+              mountPath: /usr/local/etc/haproxy/haproxy.cfg
+              subPath: haproxy.cfg
+      volumes:
+        - name: config
+          configMap:
+            name: haproxy-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: haproxy
+  labels:
+    app: haproxy
+spec:
+  type: NodePort
+  ports:
+    - name: sql
+      port: 26257
+      targetPort: 26257
+      nodePort: 30257
+    - name: stats
+      port: 8404
+      targetPort: 8404
+      nodePort: 30404
+  selector:
+    app: haproxy
