@@ -1,0 +1,14 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+docs
+k8s
+migrations
+scripts
+.env
+.env.example
+README.md
+Makefile

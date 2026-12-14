@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dims-app-secret
+type: Opaque
+stringData:
+  JWT_SECRET: "dims-k8s-jwt-secret-change-in-prod"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fastapi
+  labels:
+    app: fastapi
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: fastapi
+  template:
+    metadata:
+      labels:
+        app: fastapi
+    spec:
+      nodeSelector:
+        tier: app
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: fastapi
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: fastapi
+          image: dims-api:local
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8000
+              name: http
+          env:
+            - name: DATABASE_URL
+              value: "cockroachdb+psycopg://root@haproxy:26257/dims?sslmode=disable"
+            - name: DB_POOL_MIN_SIZE
+              value: "2"
+            - name: DB_POOL_MAX_SIZE
+              value: "20"
+            - name: DB_MAX_RETRIES
+              value: "8"
+            - name: DB_RETRY_BASE_DELAY_MS
+              value: "50"
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: dims-app-secret
+                  key: JWT_SECRET
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fastapi
+  labels:
+    app: fastapi
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+  selector:
+    app: fastapi

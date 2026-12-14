@@ -20,6 +20,23 @@ nodes:
       - containerPort: 30257
         hostPort: 26257
         protocol: TCP
+  # Dedicated DB worker pool (3 nodes -> 1 CockroachDB node each)
   - role: worker
+    labels:
+      tier: db
   - role: worker
+    labels:
+      tier: db
   - role: worker
+    labels:
+      tier: db
+  # Dedicated App/Proxy worker pool (3 nodes -> FastAPI, HAProxy, Nginx)
+  - role: worker
+    labels:
+      tier: app
+  - role: worker
+    labels:
+      tier: app
+  - role: worker
+    labels:
+      tier: app

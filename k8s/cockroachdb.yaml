@@ -55,6 +55,13 @@ spec:
         app: cockroachdb
     spec:
       terminationGracePeriodSeconds: 30
+      nodeSelector:
+        tier: db
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: db
+          effect: NoSchedule
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -122,6 +129,13 @@ spec:
   template:
     spec:
       restartPolicy: OnFailure
+      nodeSelector:
+        tier: db
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: db
+          effect: NoSchedule
       containers:
         - name: cluster-init
           image: cockroachdb/cockroach:v23.1.17

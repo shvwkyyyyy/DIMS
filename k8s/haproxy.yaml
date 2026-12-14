@@ -50,6 +50,8 @@ spec:
       labels:
         app: haproxy
     spec:
+      nodeSelector:
+        tier: app
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
