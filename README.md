@@ -5,7 +5,7 @@
 [![FastAPI](https://img.shields.io/badge/API-FastAPI%20%2B%20SQLAlchemy%202.0-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![HAProxy](https://img.shields.io/badge/Load%20Balancer-HAProxy%202.9-005571)](https://www.haproxy.org/)
 
-**DIMS (Distributed Inventory Management System)** is a multi-branch, multi-warehouse inventory management application built on **CockroachDB v23.1**, **Kubernetes (`kind`)**, **HAProxy**, and **FastAPI**.
+**DIMS (Distributed Inventory Management System)** is a multi-branch, multi-warehouse inventory management application built on **CockroachDB v23.1**, **Kubernetes (`kind`)**, **HAProxy**, **FastAPI**, and **Nginx**.
 
 It is designed as a **modular monolith** where both the **REST API** and **CLI** call the exact same business services and `SERIALIZABLE` database transactions, demonstrating how real applications handle distributed SQL consistency, `SQLSTATE 40001` serialization retries, idempotent writes, and automatic node failover.
 
@@ -18,7 +18,7 @@ It is designed as a **modular monolith** where both the **REST API** and **CLI**
 3. [Repository Structure](#3-repository-structure)
 4. [Installation & Setup Guide](#4-installation--setup-guide)
 5. [Quick API Walkthrough](#5-quick-api-walkthrough)
-6. [Testing Fault Tolerance & Self-Healing](#6-testing-fault-tolerance--self-healing)
+6. [Testing Fault Tolerance & Measured Benchmark Results](#6-testing-fault-tolerance--measured-benchmark-results)
 7. [Roadmap & Current Progress](#7-roadmap--current-progress)
 8. [Production Hardening Notes](#8-production-hardening-notes)
 9. [Documentation & Contributors](#9-documentation--contributors)
@@ -32,40 +32,45 @@ It is designed as a **modular monolith** where both the **REST API** and **CLI**
                         │    Client / Locust   │
                         │    & Typer CLI       │
                         └──────────┬───────────┘
-                                   │ HTTP (port 8080)
+                                   │ HTTP (localhost:8080 → NodePort 30080)
                                    ▼
                         ┌──────────────────────┐
-                        │        Nginx         │  HTTP Load Balancer
+                        │   Nginx (tier=app)   │  Layer 7 HTTP Reverse Proxy
+                        │    (dims-worker5)    │  (`Connection: close` round-robin)
                         └──────────┬───────────┘
                    ┌───────────────┼───────────────┐
                    ▼               ▼               ▼
              ┌──────────┐    ┌──────────┐    ┌──────────┐
              │ FastAPI  │    │ FastAPI  │    │ FastAPI  │  3× Stateless Pods
-             │  Pod 1   │    │  Pod 2   │    │  Pod 3   │  (sync `def` threadpool + retries)
+             │ worker4  │    │ worker5  │    │ worker6  │  (`tier=app`, sync `def` pool)
              └────┬─────┘    └────┬─────┘    └────┬─────┘
                   └───────────────┼───────────────┘
                                   │ SQL / TCP (port 26257)
                                   ▼
                     ┌───────────────────────────┐
                     │   HAProxy (2 Replicas)    │  TCP Load Balancer + /health?ready=1
-                    │  (dims-worker & worker2)  │  + dynamic K8s DNS (`resolvers k8s`)
+                    │  (dims-worker4 & worker6) │  + dynamic K8s DNS (`resolvers k8s`)
                     └──────┬──────┬──────┬──────┘
                            │      │      │
           ┌────────────────┘      │      └────────────────┐
           ▼                       ▼                       ▼
 ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
 │  cockroachdb-0   │    │  cockroachdb-1   │    │  cockroachdb-2   │
-│  (dims-worker)   │◄──►│  (dims-worker3)  │◄──►│  (dims-worker2)  │
-│    PVC Storage   │    │    PVC Storage   │    │    PVC Storage   │
+│  (dims-worker)   │◄──►│  (dims-worker2)  │◄──►│  (dims-worker3)  │
+│  tier=db (PVC)   │    │  tier=db (PVC)   │    │  tier=db (PVC)   │
 └──────────────────┘    └──────────────────┘    └──────────────────┘
        3-Node CockroachDB v23.1 StatefulSet (Raft Quorum = 2/3)
 ```
 
 ### Why Each Layer Exists
 
-- **CockroachDB v23.1 (`StatefulSet`, 3 Replicas):** Splits data into 64 MiB **Ranges** replicated 3 ways via **Raft consensus**. With 3 nodes, any write needs a **quorum of 2**, so the cluster survives a node crash with zero lost commits. Required `podAntiAffinity` guarantees each database pod runs on a separate Kubernetes worker node (`dims-worker`, `dims-worker2`, `dims-worker3`), each with its own PersistentVolumeClaim (`datadir`). When a pod dies, Kubernetes automatically spins up a replacement and reattaches its disk.
+- **Dedicated Kubernetes Node Pools (`6 Workers + 1 Control Plane`):**
+  - **DB Pool (`dims-worker`, `dims-worker2`, `dims-worker3`):** Labeled `tier=db` and tainted with `dedicated=db:NoSchedule` so *only* CockroachDB pods (and `cockroachdb-init`) can schedule here — isolating database Raft heartbeats and disk I/O from noisy API load spikes.
+  - **App/Proxy Pool (`dims-worker4`, `dims-worker5`, `dims-worker6`):** Labeled `tier=app`, running the 3 FastAPI pods (1 per worker via strict `podAntiAffinity`), 2 HAProxy pods, and Nginx.
+- **CockroachDB v23.1 (`StatefulSet`, 3 Replicas):** Splits data into 64 MiB **Ranges** replicated 3 ways via **Raft consensus**. With 3 nodes, any write needs a **quorum of 2**, so the cluster survives a node crash with zero lost commits. Each pod owns a PersistentVolumeClaim (`datadir`). When a pod dies, Kubernetes automatically spins up a replacement and reattaches its disk.
 - **HAProxy (`Deployment`, 2 Replicas):** Eliminates the database proxy single point of failure. Polls `/health?ready=1` on port `8080` every 2 seconds and stops routing new SQL connections to unhealthy nodes. Uses `resolvers k8s` (`hold valid 10s`) to dynamically re-resolve Pod IPs when Kubernetes replaces a deleted CockroachDB pod.
-- **FastAPI (`app/`, plain `def` endpoints):** Stateless application tier with `X-Served-By: <POD_NAME>` headers on every response. Database routes use synchronous **`def`** (not `async def`) so blocking SQLAlchemy calls and retry backoff sleeps run in FastAPI's threadpool without freezing the event loop.
+- **FastAPI (`Deployment`, 3 Replicas, plain `def` endpoints):** Stateless application tier with `JWT_SECRET` mounted from a Kubernetes `Secret` (`dims-app-secret`), `POD_NAME` injected via the Downward API into `X-Served-By` headers, and `RollingUpdate` configured with `maxSurge: 0, maxUnavailable: 1` so rollouts replace pods cleanly across the 3 `tier=app` workers. Database routes use synchronous **`def`** (not `async def`) so blocking SQLAlchemy calls and retry backoff sleeps run in FastAPI's threadpool without freezing the event loop.
+- **Nginx (`Deployment`, `tier=app`, `NodePort 30080 → localhost:8080`):** Layer 7 HTTP entry point fronting the 3 FastAPI pods. Sets `proxy_set_header Connection "close"` on the internal Nginx → FastAPI hop so `kube-proxy` distributes every HTTP request evenly across all 3 FastAPI pods instead of pinning Keep-Alive connections to one pod.
 - **Modular Monolith (`app/services/`):** Both the FastAPI routers (`app/api/`) and the Typer CLI (`app/cli.py`) invoke the exact same service layer so business rules and transactions are never duplicated.
 
 ---
@@ -125,17 +130,24 @@ DIMS/
 │   ├── dims_erd.md             # Mermaid ERD documentation + CockroachDB constraints
 │   └── dims_erd.mmd            # Standalone Mermaid ERD source
 ├── k8s/
-│   ├── kind-config.yaml        # 1 control-plane + 3 worker nodes + host port mappings
-│   ├── cockroachdb.yaml        # 3-node StatefulSet + Anti-Affinity + PVCs + Init Job
-│   └── haproxy.yaml            # 2-replica HAProxy Deployment + k8s DNS resolver + Stats UI
+│   ├── kind-config.yaml        # 1 control-plane + 3 tier=db workers + 3 tier=app workers
+│   ├── cockroachdb.yaml        # 3-node StatefulSet + taints/tolerations + Anti-Affinity + PVCs
+│   ├── haproxy.yaml            # 2-replica HAProxy Deployment (tier=app) + k8s DNS resolver
+│   ├── fastapi.yaml            # 3-replica FastAPI Deployment (tier=app) + K8s Secret + Anti-Affinity
+│   └── nginx.yaml              # Nginx Layer-7 HTTP proxy (tier=app) -> NodePort 30080 (localhost:8080)
 ├── migrations/
 │   └── 001_initial_schema.sql  # Source-of-truth CockroachDB v23.1 schema (15 core tables)
-├── scripts/                    # Load & fault-tolerance test scripts (upcoming)
+├── scripts/
+│   ├── stress_test.py          # Parallel inserts, 40001 hot-row contention, duplicate idempotency
+│   └── locustfile.py           # Locust mixed read/write load test & failover workload
+├── .dockerignore
 ├── .env.example                # Environment variables template
 ├── .gitignore
-├── Makefile                    # 1-command cluster, venv, migration, and API helpers
+├── Dockerfile                  # Python 3.12-slim image for FastAPI pods
+├── Makefile                    # 1-command cluster, build, deploy, migration, and test helpers
 ├── README.md
-└── requirements.txt
+├── requirements.txt            # Production runtime dependencies
+└── requirements-dev.txt        # Load-testing dev dependencies (locust)
 ```
 
 ---
@@ -155,87 +167,92 @@ git clone https://github.com/shvwkyyyyy/DIMS.git
 cd DIMS
 cp .env.example .env
 make venv
+.venv/bin/pip install -r requirements-dev.txt
 ```
 
-### Step 2: Pull Base Images & Start the 4-Node Kubernetes Cluster
+### Step 2: Pull Base Images & Start the 7-Node Kubernetes Cluster
 ```bash
 docker pull cockroachdb/cockroach:v23.1.17
 docker pull haproxy:2.9-alpine
+docker pull nginx:alpine
 make up
 ```
-> **Note:** `make up` creates a 4-node `kind` cluster (`1 control-plane + 3 workers`), imports the pulled Docker images directly into each `kind` node's `containerd` store via `ctr` (so `kind` doesn't need outbound proxy access to Docker Hub), deploys the 3-node CockroachDB `StatefulSet` + 2 HAProxy replicas, and waits until all pods are `Ready`.
+> **Note:** `make up` creates a 7-node `kind` cluster (`1 control-plane + 3 tier=db + 3 tier=app`), taints the `tier=db` nodes (`dedicated=db:NoSchedule`), imports CockroachDB/HAProxy images into their respective `kind` nodes via `ctr`, and waits until all pods are `Ready`.
 
-### Step 3: Apply the Database Schema & Check Cluster Health
+### Step 3: Apply the Database Schema & Seed Initial Admin
 ```bash
 make migrate
-make status
-```
-Verify in the output of `make status` that:
-- `cockroachdb-0`, `cockroachdb-1`, and `cockroachdb-2` are scheduled on **3 different worker nodes** (`dims-worker`, `dims-worker2`, `dims-worker3`).
-- Both `haproxy` pods are `Running` across separate workers.
-- `cockroach node status` reports all 3 nodes with `is_available = true` and `is_live = true`.
-
-### Step 4: Seed Initial Admin & Run the FastAPI Server
-```bash
 make seed-admin
-make run-api
 ```
 *(Default seeded admin credentials: `admin` / `admin123` — CLI-only bootstrap so no unauthenticated `/bootstrap` route is exposed over HTTP.)*
 
+### Step 4: Build & Deploy the 3× FastAPI Pods + Nginx
+```bash
+make deploy-app
+make status
+```
+Verify in the output of `make status` that:
+- `cockroachdb-0`, `cockroachdb-1`, and `cockroachdb-2` run exclusively on `dims-worker`, `dims-worker2`, and `dims-worker3` (`tier=db`).
+- The 3 `fastapi` pods run 1-per-node across `dims-worker4`, `dims-worker5`, and `dims-worker6` (`tier=app`), alongside the 2 `haproxy` pods and `nginx`.
+- `cockroach node status` reports all 3 nodes with `is_available = true` and `is_live = true`.
+
 ### Step 5: Open Dashboards & API Docs
-- **Swagger / OpenAPI Docs:** `http://localhost:8000/docs`
+- **API Entry Point (Nginx → 3× FastAPI):** `http://localhost:8080`
+- **Swagger / OpenAPI Docs:** `http://localhost:8080/docs`
 - **CockroachDB DB Console:** `http://localhost:8081` (ranges, Raft replicas, per-node SQL QPS)
 - **HAProxy Stats Dashboard:** `http://localhost:8404` (live green/red backend node status)
 - **HAProxy SQL Port (host):** `localhost:26257`
+
+*(Optional for local API dev outside Kubernetes: `make run-api` starts a single Uvicorn instance on `http://localhost:8000`.)*
 
 ---
 
 ## 5. Quick API Walkthrough
 
 ```bash
-# 1. Health check (returns serving pod + connected CockroachDB node_id)
-curl -s http://localhost:8000/health
+# 1. Health check (watch X-Served-By rotate across all 3 FastAPI pods!)
+curl -i -s http://localhost:8080/health
 
 # 2. Authenticate and store JWT token
-TOKEN=$(curl -s -X POST http://localhost:8000/auth/login \
+TOKEN=$(curl -s -X POST http://localhost:8080/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"admin123"}' \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
 # 3. Create Branch, Warehouse, Product, and Variant
-BRANCH_ID=$(curl -s -X POST http://localhost:8000/branches \
+BRANCH_ID=$(curl -s -X POST http://localhost:8080/branches \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"code":"BR-CAI","name":"Cairo Main Branch"}' \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
 
-WH_ID=$(curl -s -X POST http://localhost:8000/warehouses \
+WH_ID=$(curl -s -X POST http://localhost:8080/warehouses \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"branch_id\":\"$BRANCH_ID\",\"code\":\"WH-CAI-1\",\"name\":\"Cairo Central Warehouse\"}" \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
 
-PROD_ID=$(curl -s -X POST http://localhost:8000/products \
+PROD_ID=$(curl -s -X POST http://localhost:8080/products \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"category":"Electronics","brand":"Acme","name":"Wireless Scanner"}' \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
 
-VAR_ID=$(curl -s -X POST http://localhost:8000/variants \
+VAR_ID=$(curl -s -X POST http://localhost:8080/variants \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"product_id\":\"$PROD_ID\",\"sku\":\"SCN-001\",\"cost_price\":\"50.00\",\"sell_price\":\"85.00\",\"min_stock_level\":10}" \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
 
 # 4. Idempotent stock adjustment (+50 sent twice with the same Idempotency-Key -> stays 50!)
-curl -s -X POST http://localhost:8000/inventory/adjust \
+curl -s -X POST http://localhost:8080/inventory/adjust \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -H "Idempotency-Key: init-stock-001" \
   -d "{\"warehouse_id\":\"$WH_ID\",\"variant_id\":\"$VAR_ID\",\"qty_delta\":50}"
 
-curl -s -X POST http://localhost:8000/inventory/adjust \
+curl -s -X POST http://localhost:8080/inventory/adjust \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -H "Idempotency-Key: init-stock-001" \
   -d "{\"warehouse_id\":\"$WH_ID\",\"variant_id\":\"$VAR_ID\",\"qty_delta\":50}"
 
 # 5. Negative stock is rejected atomically (returns 409 InsufficientStockError)
-curl -i -s -X POST http://localhost:8000/inventory/adjust \
+curl -i -s -X POST http://localhost:8080/inventory/adjust \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -H "Idempotency-Key: bad-stock-001" \
   -d "{\"warehouse_id\":\"$WH_ID\",\"variant_id\":\"$VAR_ID\",\"qty_delta\":-999}"
@@ -243,24 +260,43 @@ curl -i -s -X POST http://localhost:8000/inventory/adjust \
 
 ---
 
-## 6. Testing Fault Tolerance & Self-Healing
+## 6. Testing Fault Tolerance & Measured Benchmark Results
 
-### Test 1: Automatic Kubernetes Pod Replacement (Self-Healing)
-While sending requests to the API, delete one CockroachDB pod:
+### Running the Test Suite
 ```bash
+# 1. Concurrency, 40001 hot-row contention, and duplicate idempotency suite
+make test-stress
+
+# 2. 30-second Locust load test (30 concurrent users across Nginx -> 3x FastAPI -> CockroachDB)
+make test-load
+
+# 3. Live node-kill & self-healing test (run in a second terminal during `make test-load`)
 kubectl delete pod cockroachdb-2
 ```
-1. **HAProxy (`http://localhost:8404`)** marks `crdb2` **DOWN** within ~4 seconds and routes traffic to `cockroachdb-0` and `cockroachdb-1` (2/3 Raft quorum intact).
-2. **`run_transaction()`** recovers any dropped in-flight connection for idempotent requests seamlessly.
-3. **Kubernetes `StatefulSet`** spins up a fresh `cockroachdb-2` on `dims-worker2`, reattaches its PVC, catches up via Raft, and HAProxy puts it back in rotation automatically (`resolvers k8s`).
 
-### Test 2: Sustained Node Outage (60+ Seconds)
-To demonstrate uninterrupted operation while a node remains offline:
-```bash
-kubectl scale statefulset cockroachdb --replicas=2
-# ...run reads/writes while 1 node is down...
-kubectl scale statefulset cockroachdb --replicas=3
-```
+### Measured Results (Verified Against Live 7-Node `kind` Cluster)
+
+#### 1. Concurrency, `40001` Contention & Idempotency (`scripts/stress_test.py`)
+| Test | Workload | Result | FastAPI Pod Distribution |
+|---|---|---|---|
+| **1A. Parallel Insertions** | 120 variants across 30 threads | **`120/120` `201`** in `0.44s` (**273.9 req/s**) | 38 / 49 / 33 across all 3 pods |
+| **1B. `40001` Hot-Row Contention** | Seed `20`, 50 concurrent `-1` deductions | **`20` `200` + `30` `409`**, final stock = **`0`** (`0.82s`) | 22 / 15 / 13 across all 3 pods |
+| **1C. Duplicate Idempotency** | 10 simultaneous `+10` with **same** `Idempotency-Key` | **`10/10` `200`**, stock increased by **`+10` once** | Clean `SERIALIZABLE` retry handling |
+
+- FastAPI pod logs confirmed real **`SQLSTATE 40001`** serialization conflicts were caught and transparently retried across all 3 pods (`Retryable DB error on attempt 1/9 (sqlstate=40001)...` → `Transaction succeeded after 1 retry attempt(s).`).
+
+#### 2. Sustained Mixed Load Test (`scripts/locustfile.py`, 30 Users, 30s)
+- **Total Requests:** `5,801` | **Failures:** **`0 (0.00%)`** | **Throughput:** **`194.30 req/s`**
+- **Latency:** `p50 = 10 ms` | `p95 = 42 ms` | `p99 = 55 ms` | `max = 94 ms`
+- **Cluster Distribution:** Raft leaseholders for `dims` tables were spread across all 3 CockroachDB nodes (**Node 1: `7`, Node 2: `2`, Node 3: `6`**).
+
+#### 3. Live Node-Kill & Self-Healing Failover (50s Locust, 20 Users, `kubectl delete pod cockroachdb-2` at `t=10s`)
+- **Total Requests:** `5,579` | **Failures:** **`0 (0.00%)`** | **Throughput:** **`111.89 req/s`**
+- **Latency:** `p50 = 8 ms` | `p95 = 35 ms` | `p99 = 49 ms` *(single `31,084 ms` tail spike during pod drain/lease transfer before transparent retry)*
+- **Recovery Observed:**
+  - Kubernetes `StatefulSet` recreated `cockroachdb-2` on `dims-worker3` with a new Pod IP (`10.244.4.3 → 10.244.4.4`), reattaching its PVC and rejoining the cluster in **~5 seconds**.
+  - HAProxy (`resolvers k8s`) automatically detected the new IP and returned `crdb2` to `UP`.
+  - FastAPI logs captured automatic dropped-socket recovery: `Retryable DB error on attempt 1/9 (connection_lost:OperationalError(idempotent=True))...` → `Transaction succeeded after 1 retry attempt(s).`
 
 To tear down the entire cluster cleanly when finished:
 ```bash
@@ -271,13 +307,13 @@ make down
 
 ## 7. Roadmap & Current Progress
 
-- [x] **Infrastructure:** 4-node `kind` cluster (`1 control-plane + 3 workers`), 3-node CockroachDB v23.1 `StatefulSet` with anti-affinity & PVCs, 2-replica HAProxy, and `Makefile` automation.
+- [x] **Infrastructure:** 7-node `kind` cluster (`1 control-plane + 3 tier=db + 3 tier=app`), 3-node CockroachDB v23.1 `StatefulSet` with taints/anti-affinity & PVCs, 2-replica HAProxy, and `Makefile` automation.
 - [x] **Distributed Schema:** 15-table core schema with UUIDv4 PKs, composite `inventory_balances` PK, hash-sharded indexes, and Row-Level TTL on `idempotency_keys`.
 - [x] **Reliability Layer:** SQLAlchemy 2.0 + `psycopg` v3 pool (`pool_pre_ping`, `pool_recycle=300`) + 3-branch `run_transaction()` + `execute_idempotent()`.
 - [x] **Phase 4A (Implemented & Verified):** Auth/RBAC (`bcrypt` + JWT), Branches & Warehouses, Products & Variants, Inventory adjustments, movements & low-stock alerts, and `seed-admin` CLI.
-- [ ] **Phase 4B:** Sales (`POST /sales` with sorted `FOR UPDATE` locking), Purchasing (`suppliers`, `purchase-orders`, partial `receive`), Multi-Warehouse Stock Transfers, Summary Reports (`?stale=true` follower reads), and full Typer CLI.
-- [ ] **Phase 5:** `Dockerfile` + 3× FastAPI Pods (with K8s `Secret` for `JWT_SECRET`) + Nginx HTTP Load Balancer on `localhost:8080`.
-- [ ] **Phase 6:** Locust load testing (RPS, p50/p95/p99 latency), hot-row `40001` contention test, concurrent insertion test, and node-kill stress test report.
+- [x] **Phase 5 (Deployed & Verified):** `Dockerfile` + 3× FastAPI Pods (with K8s `Secret` + `maxSurge: 0, maxUnavailable: 1`) + Nginx HTTP Load Balancer on `localhost:8080`.
+- [x] **Phase 6 (Executed & Verified):** Concurrent insertion, `40001` hot-row contention, duplicate idempotency, Locust load testing, and live node-kill self-healing tests.
+- [ ] **Phase 4B (Optional Extension):** Sales (`POST /sales` with sorted `FOR UPDATE` locking), Purchasing (`suppliers`, `purchase-orders`, partial `receive`), Multi-Warehouse Stock Transfers, Summary Reports (`?stale=true` follower reads), and full Typer CLI.
 
 ---
 
@@ -286,7 +322,7 @@ make down
 For local Kubernetes development and coursework demonstration, CockroachDB runs with `--insecure` and plain HTTP inside `kind`. Before deploying to production:
 - Enable CockroachDB node-to-node and client TLS (`--certs-dir`) with Kubernetes Secrets.
 - Create a dedicated least-privilege database user instead of `root`.
-- Store `JWT_SECRET` in a Kubernetes `Secret` and terminate HTTPS TLS at Nginx/Ingress.
+- Rotate `JWT_SECRET` in `k8s/fastapi.yaml` (or externalize via sealed secrets) and terminate HTTPS TLS at Nginx/Ingress.
 
 ---
 
@@ -298,3 +334,4 @@ For local Kubernetes development and coursework demonstration, CockroachDB runs 
 
 ### Contributors
 * **[@shvwkyyyyy](https://github.com/shvwkyyyyy)** — Database Design & Distributed Architecture
+* **[@OsamaElsa3dny](https://github.com/OsamaElsa3dny)** — Kubernetes Architecture, FastAPI Implementation, Reliability & Load Testing
